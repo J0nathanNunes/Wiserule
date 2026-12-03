@@ -110,5 +110,5 @@ export function validarEmail(email: string): boolean {
 }
 
 export function validarSenha(senha: string): boolean {
-  return senha.length >= 12 && senha.length <= 128;
+  return senha.length >= 6 && senha.length <= 128;
 }

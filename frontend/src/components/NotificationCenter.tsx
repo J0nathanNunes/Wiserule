@@ -45,11 +45,13 @@ export default function NotificationCenter() {
     };
   }, [open]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (automatico = false) => {
     setLoading(true);
     setError('');
     try {
-      const response = await fetch(`${API_BASE}/notificacoes`, { credentials: 'include' });
+      // O polling automático não renova a sessão (automatico=1); apenas ações
+      // do usuário contam como atividade para o controle de inatividade.
+      const response = await fetch(`${API_BASE}/notificacoes${automatico ? '?automatico=1' : ''}`, { credentials: 'include' });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível carregar notificações.');
       setItems(data.notificacoes || []);
@@ -64,7 +66,7 @@ export default function NotificationCenter() {
   useEffect(() => {
     if (!user) return;
     void load();
-    const timer = window.setInterval(() => { void load(); }, 60_000);
+    const timer = window.setInterval(() => { void load(true); }, 60_000);
     return () => window.clearInterval(timer);
   }, [load, user]);
 

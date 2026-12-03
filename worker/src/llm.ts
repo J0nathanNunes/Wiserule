@@ -103,6 +103,7 @@ REGRAS PARA USAR OS DADOS:
 - Use o código da NFS-e (inclusive subitem nacional) como evidência principal para classificar o serviço; não infira o item LC 116 apenas pelo CNAE ou pelo texto livre quando houver código explícito.
 - Preserve a distinção entre valor bruto da operação e valor líquido. Não calcule retenção como se estivesse efetivamente retida quando a nota informa "Não retido".
 - Compare o regime tributário consultado para o CNPJ com o regime declarado na NFS-e. Se diferirem ou faltarem dados, mostre a divergência e não escolha um silenciosamente.
+- Se "regime_tributario_incerto" for verdadeiro, o regime do prestador NÃO foi confirmado (consulta cadastral incompleta). Não afirme que é ou não optante do Simples/MEI e não aplique retenções federais como se o regime fosse conhecido: registre a pendência e peça a confirmação do enquadramento.
 - REGRA DO MEI: todo MEI é optante do Simples Nacional por força de lei. Se a nota emitida por MEI não mencionar o Simples Nacional, isso é NORMAL e NÃO é divergência — não cite como observação nem como falta de informação. Cite divergência de regime apenas quando os dados se contradizem (ex.: nota declara que NÃO é Simples, mas o cadastro mostra optante).
 - A condição "optante pelo Simples Nacional" declarada na NFS-e não prova, por si só, a situação cadastral atual. Informe-a como declaração do documento e compare com a consulta cadastral.
 - Não conclua que a NFS-e e a atividade efetivamente prestada são incompatíveis apenas por as descrições serem diferentes; destaque os dados e peça validação quando a diferença puder alterar o enquadramento.
@@ -488,10 +489,10 @@ export async function extraerDatosNfse(
 
     // "Descrição do Serviço" é informativo (detalhamento), não para tributação.
     // Se existe, se guarda como evidência e se verifica coherencia com o serviço prestado.
-    const descricao = rotulados.dados.servico_descricao;
-    if (descricao && descricao.trim()) {
-      (datosVotados as any).servico_descricao = descricao.trim();
-      candidatos.servico_descricao = [descricao.trim()];
+    const descricao = typeof rotulados.dados.servico_descricao === 'string' ? rotulados.dados.servico_descricao.trim() : '';
+    if (descricao) {
+      (datosVotados as any).servico_descricao = descricao;
+      candidatos.servico_descricao = [descricao];
     }
   }
   const divergentes = [...new Set([

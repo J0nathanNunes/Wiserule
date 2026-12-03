@@ -24,7 +24,6 @@ import {
   criarCredencialSenha,
   criarSessao,
   DURACAO_SESSAO_SEGUNDOS,
-  hashToken,
   invalidarSessao,
   NOME_COOKIE_SESSAO,
   renovarAtividadeSessao,
@@ -36,6 +35,13 @@ import {
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 
 export { TareaAnalisis };
+
+type CruzamentoConfirmado = {
+  status: string;
+  mensagem?: string;
+  sugestoes: Array<{ campo: string; confianca: 'forte' | 'fraca' }>;
+  divergencias_resolvidas: string[];
+};
 
 /**
  * Normaliza encoding de texto que pode ter sido corrompido por encoding duplo.
@@ -101,13 +107,6 @@ function arquivoCorrespondeExtensao(bytes: Uint8Array, extensao: string): boolea
 
 const app = new Hono<{ Bindings: Env; Variables: { usuario: UsuarioAutenticado } }>();
 
-async function notificarAdministradores(db: D1Database, tipo: 'acesso' | 'erro' | 'sistema', titulo: string, mensagem: string): Promise<void> {
-  await db.prepare(
-    `INSERT INTO notificacoes_usuario (usuario_id, tipo, titulo, mensagem)
-     SELECT id, ?, ?, ? FROM usuarios WHERE papel = 'admin' AND status = 'ativo'`,
-  ).bind(tipo, titulo, mensagem.slice(0, 500)).run();
-}
-
 // CORS
 app.use(
   '/api/*',
@@ -167,7 +166,10 @@ app.use('/api/*', async (c, next) => {
   }
 
   // Cada requisição autenticada renova a janela de 10 minutos de inatividade.
-  if (token) c.executionCtx.waitUntil(renovarAtividadeSessao(c.env.DB, token).catch((e) => console.error('[AUTH] Falha ao renovar atividade da sessão:', e)));
+  // Consultas automáticas (polling de notificações) não contam como atividade
+  // do usuário, para que a sessão expire de fato após 10 minutos de inatividade.
+  const consultaAutomatica = new URL(c.req.url).searchParams.get('automatico') === '1';
+  if (token && !consultaAutomatica) c.executionCtx.waitUntil(renovarAtividadeSessao(c.env.DB, token).catch((e) => console.error('[AUTH] Falha ao renovar atividade da sessão:', e)));
 
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(metodo)) {
     if (!origem || !getConfig(c.env).corsOrigins.includes(origem)) {
@@ -232,7 +234,7 @@ app.post('/api/auth/bootstrap', async (c) => {
     return c.json({ status: 'error', error: 'Não foi possível validar a inicialização.' }, 403);
   }
   if (nome.length < 2 || nome.length > 100 || !validarEmail(email) || !validarSenha(senha)) {
-    return c.json({ status: 'error', error: 'Informe nome, e-mail válido e senha com pelo menos 12 caracteres.' }, 400);
+    return c.json({ status: 'error', error: 'Informe nome, e-mail válido e senha com pelo menos 6 caracteres.' }, 400);
   }
 
   let admins: { total: number } | null;
@@ -279,42 +281,6 @@ app.get('/api/auth/configuracao', async (c) => {
   if (!c.env.DB) return c.json({ status: 'error', error: 'O banco de dados não está configurado.' }, 503);
   const admin = await c.env.DB.prepare("SELECT 1 AS configurado FROM usuarios WHERE papel = 'admin' LIMIT 1").first();
   return c.json({ status: 'sucesso', inicializacaoDisponivel: !admin && Boolean(c.env.AUTH_BOOTSTRAP_SECRET) });
-});
-
-app.post('/api/auth/cadastro', async (c) => {
-  if (!c.env.DB) return c.json({ status: 'error', error: 'O banco de dados não está configurado.' }, 503);
-  const body = await c.req.json<{ nome?: string; email?: string; senha?: string }>().catch(() => null);
-  const nome = body?.nome?.trim() || '';
-  const email = body?.email?.trim().toLowerCase() || '';
-  const senha = body?.senha || '';
-  if (!body || nome.length < 2 || nome.length > 100 || !validarEmail(email) || !validarSenha(senha)) {
-    return c.json({ status: 'error', error: 'Informe nome, e-mail válido e senha com pelo menos 12 caracteres.' }, 400);
-  }
-  const ip = c.req.header('CF-Connecting-IP') || 'desconhecido';
-  const cadastrosRecentes = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM tentativas_login
-     WHERE email = ? AND tentada_em > datetime('now', '-1 hour')`,
-  ).bind(`cadastro:${ip}`).first<{ total: number }>();
-  if ((cadastrosRecentes?.total || 0) >= 5) {
-    return c.json({ status: 'error', error: 'Limite de cadastros atingido. Tente novamente em uma hora.' }, 429);
-  }
-  await c.env.DB.prepare('INSERT INTO tentativas_login (email, ip) VALUES (?, ?)').bind(`cadastro:${ip}`, ip).run();
-  await c.env.DB.prepare("DELETE FROM tentativas_login WHERE tentada_em < datetime('now', '-1 day')").run();
-  const credencial = await criarCredencialSenha(senha);
-  try {
-    await c.env.DB.prepare(
-      `INSERT INTO usuarios (id, nome, email, senha_hash, senha_salt, papel, status)
-       VALUES (?, ?, ?, ?, ?, 'usuario', 'pendente')`,
-    ).bind(idNovoUsuario(), nome, email, credencial.hash, credencial.salt).run();
-  } catch {
-    return c.json({ status: 'error', error: 'Já existe um cadastro com este e-mail.' }, 409);
-  }
-  try {
-    await notificarAdministradores(c.env.DB, 'acesso', 'Nova solicitação de acesso', `${nome} (${email}) aguarda aprovação.`);
-  } catch (e) {
-    console.error('[AUTH] Falha ao notificar administradores sobre cadastro:', e);
-  }
-  return c.json({ status: 'pendente', mensagem: 'Cadastro recebido. O acesso será liberado após aprovação por um administrador.' }, 201);
 });
 
 app.post('/api/auth/login', async (c) => {
@@ -410,6 +376,49 @@ app.get('/api/usuarios', async (c) => {
   return c.json({ status: 'sucesso', usuarios: usuarios.results || [] });
 });
 
+// Cadastro de usuários é exclusivo de administradores: não existe
+// autoatendimento de acesso (a antiga rota pública /api/auth/cadastro foi removida).
+app.post('/api/usuarios', async (c) => {
+  const administrador = c.get('usuario');
+  if (administrador.papel !== 'admin') return c.json({ status: 'error', error: 'Apenas administradores podem criar usuários.' }, 403);
+  if (!c.env.DB) return c.json({ status: 'error', error: 'O banco de dados não está configurado.' }, 503);
+
+  const body = await c.req.json<{ nome?: string; email?: string; senha?: string; papel?: string; status?: string }>().catch(() => null);
+  const nome = body?.nome?.trim() || '';
+  const email = body?.email?.trim().toLowerCase() || '';
+  const senha = body?.senha || '';
+  const papel = body?.papel === 'admin' ? 'admin' : 'usuario';
+  const status = ['ativo', 'pendente', 'recusado'].includes(body?.status || '') ? body!.status! : 'ativo';
+
+  if (!body || nome.length < 2 || nome.length > 100 || !validarEmail(email) || !validarSenha(senha)) {
+    return c.json({ status: 'error', error: 'Informe nome, e-mail válido e senha com pelo menos 6 caracteres.' }, 400);
+  }
+
+  const credencial = await criarCredencialSenha(senha);
+  const id = idNovoUsuario();
+  try {
+    await c.env.DB.prepare(
+      `INSERT INTO usuarios (id, nome, email, senha_hash, senha_salt, papel, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(id, nome, email, credencial.hash, credencial.salt, papel, status).run();
+  } catch {
+    return c.json({ status: 'error', error: 'Já existe um usuário com este e-mail.' }, 409);
+  }
+
+  if (status === 'ativo') {
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO notificacoes_usuario (usuario_id, tipo, titulo, mensagem)
+         VALUES (?, 'acesso', 'Conta criada', 'Sua conta no Wiserule foi criada por um administrador.')`,
+      ).bind(id).run();
+    } catch (e) {
+      console.error('[AUTH] Falha ao notificar usuário criado:', e);
+    }
+  }
+
+  return c.json({ status: 'sucesso', usuario: { id, nome, email, papel, status } }, 201);
+});
+
 app.get('/api/notificacoes', async (c) => {
   const usuarioId = c.get('usuario').id;
   try {
@@ -457,16 +466,40 @@ app.delete('/api/notificacoes/:id', async (c) => {
 app.patch('/api/usuarios/:id', async (c) => {
   const administrador = c.get('usuario');
   if (administrador.papel !== 'admin') return c.json({ status: 'error', error: 'Apenas administradores podem gerenciar usuários.' }, 403);
+  if (!c.env.DB) return c.json({ status: 'error', error: 'O banco de dados não está configurado.' }, 503);
+
   const id = c.req.param('id');
-  const body = await c.req.json<{ status?: string; papel?: string }>().catch(() => null);
-  if (!body || !['ativo', 'recusado'].includes(body.status || '') || !['usuario', 'admin'].includes(body.papel || 'usuario')) {
-    return c.json({ status: 'error', error: 'Ação de gerenciamento inválida.' }, 400);
+  const body = await c.req.json<{ nome?: string; email?: string; senha?: string; papel?: string; status?: string }>().catch(() => null);
+  if (!body) return c.json({ status: 'error', error: 'Ação de gerenciamento inválida.' }, 400);
+
+  const atual = await c.env.DB.prepare(
+    'SELECT nome, email, papel, status FROM usuarios WHERE id = ?',
+  ).bind(id).first<{ nome: string; email: string; papel: 'admin' | 'usuario'; status: 'pendente' | 'ativo' | 'recusado' }>();
+  if (!atual) return c.json({ status: 'error', error: 'Usuário não encontrado.' }, 404);
+
+  const nome = body.nome !== undefined ? body.nome.trim() : atual.nome;
+  const email = body.email !== undefined ? body.email.trim().toLowerCase() : atual.email;
+  const papel = body.papel !== undefined ? body.papel : atual.papel;
+  const status = body.status !== undefined ? body.status : atual.status;
+  const senha = body.senha || '';
+
+  if (nome.length < 2 || nome.length > 100 || !validarEmail(email)) {
+    return c.json({ status: 'error', error: 'Informe nome e e-mail válidos.' }, 400);
   }
-  if (id === administrador.id && (body.status !== 'ativo' || body.papel === 'usuario')) {
+  if (!['usuario', 'admin'].includes(papel)) {
+    return c.json({ status: 'error', error: 'Papel inválido.' }, 400);
+  }
+  if (!['pendente', 'ativo', 'recusado'].includes(status)) {
+    return c.json({ status: 'error', error: 'Status inválido.' }, 400);
+  }
+  if (senha && !validarSenha(senha)) {
+    return c.json({ status: 'error', error: 'A nova senha deve ter entre 6 e 128 caracteres.' }, 400);
+  }
+
+  if (id === administrador.id && (status !== 'ativo' || papel !== 'admin')) {
     return c.json({ status: 'error', error: 'Não é possível remover o próprio acesso administrativo.' }, 400);
   }
-  const atual = await c.env.DB.prepare('SELECT papel, status FROM usuarios WHERE id = ?').bind(id).first<{ papel: string; status: string }>();
-  if (atual?.papel === 'admin' && atual.status === 'ativo' && (body.status !== 'ativo' || body.papel !== 'admin')) {
+  if (atual.papel === 'admin' && atual.status === 'ativo' && (status !== 'ativo' || papel !== 'admin')) {
     const outrosAdmins = await c.env.DB.prepare(
       "SELECT COUNT(*) AS total FROM usuarios WHERE papel = 'admin' AND status = 'ativo' AND id <> ?",
     ).bind(id).first<{ total: number }>();
@@ -474,23 +507,84 @@ app.patch('/api/usuarios/:id', async (c) => {
       return c.json({ status: 'error', error: 'Mantenha pelo menos um administrador ativo no sistema.' }, 400);
     }
   }
-  const resultado = await c.env.DB.prepare(
-    `UPDATE usuarios SET status = ?, papel = ?, atualizado_em = datetime('now') WHERE id = ?`,
-  ).bind(body.status, body.papel, id).run();
-  if (!resultado.meta.changes) return c.json({ status: 'error', error: 'Usuário não encontrado.' }, 404);
-  if (body.status !== 'ativo') {
+
+  const credencial = senha ? await criarCredencialSenha(senha) : null;
+  try {
+    if (credencial) {
+      await c.env.DB.prepare(
+        `UPDATE usuarios
+         SET nome = ?, email = ?, papel = ?, status = ?, senha_hash = ?, senha_salt = ?, atualizado_em = datetime('now')
+         WHERE id = ?`,
+      ).bind(nome, email, papel, status, credencial.hash, credencial.salt, id).run();
+    } else {
+      await c.env.DB.prepare(
+        `UPDATE usuarios
+         SET nome = ?, email = ?, papel = ?, status = ?, atualizado_em = datetime('now')
+         WHERE id = ?`,
+      ).bind(nome, email, papel, status, id).run();
+    }
+  } catch {
+    return c.json({ status: 'error', error: 'Já existe um usuário com este e-mail.' }, 409);
+  }
+
+  // Desativar ou trocar a senha encerra sessões; a sessão do próprio admin é preservada.
+  if ((status !== 'ativo' || senha) && id !== administrador.id) {
     await c.env.DB.prepare('DELETE FROM sessoes_usuario WHERE usuario_id = ?').bind(id).run();
   }
-  try {
-    const alvo = await c.env.DB.prepare('SELECT email FROM usuarios WHERE id = ?').bind(id).first<{ email: string }>();
-    if (alvo) await c.env.DB.prepare(
-      `INSERT INTO notificacoes_usuario (usuario_id, tipo, titulo, mensagem)
-       VALUES (?, 'acesso', ?, ?)`,
-    ).bind(id, body.status === 'ativo' ? 'Acesso aprovado' : 'Solicitação de acesso recusada',
-      body.status === 'ativo' ? 'Seu acesso ao Wiserule foi liberado.' : 'Sua solicitação não foi aprovada. Se necessário, fale com um administrador.').run();
-  } catch (e) {
-    console.error('[AUTH] Falha ao notificar usuário sobre a decisão de acesso:', e);
+
+  if (status !== atual.status) {
+    try {
+      const titulo = status === 'ativo'
+        ? 'Acesso aprovado'
+        : atual.status === 'ativo'
+          ? 'Acesso desativado'
+          : 'Solicitação de acesso recusada';
+      const mensagem = status === 'ativo'
+        ? 'Seu acesso ao Wiserule foi liberado.'
+        : atual.status === 'ativo'
+          ? 'Seu acesso ao Wiserule foi desativado por um administrador.'
+          : 'Sua solicitação não foi aprovada. Se necessário, fale com um administrador.';
+      await c.env.DB.prepare(
+        `INSERT INTO notificacoes_usuario (usuario_id, tipo, titulo, mensagem)
+         VALUES (?, 'acesso', ?, ?)`,
+      ).bind(id, titulo, mensagem).run();
+    } catch (e) {
+      console.error('[AUTH] Falha ao notificar usuário sobre a decisão de acesso:', e);
+    }
   }
+
+  return c.json({ status: 'sucesso', usuario: { id, nome, email, papel, status } });
+});
+
+app.delete('/api/usuarios/:id', async (c) => {
+  const administrador = c.get('usuario');
+  if (administrador.papel !== 'admin') return c.json({ status: 'error', error: 'Apenas administradores podem excluir usuários.' }, 403);
+  if (!c.env.DB) return c.json({ status: 'error', error: 'O banco de dados não está configurado.' }, 503);
+
+  const id = c.req.param('id');
+  if (id === administrador.id) {
+    return c.json({ status: 'error', error: 'Não é possível excluir a própria conta.' }, 400);
+  }
+
+  const atual = await c.env.DB.prepare(
+    'SELECT papel, status FROM usuarios WHERE id = ?',
+  ).bind(id).first<{ papel: 'admin' | 'usuario'; status: string }>();
+  if (!atual) return c.json({ status: 'error', error: 'Usuário não encontrado.' }, 404);
+
+  if (atual.papel === 'admin' && atual.status === 'ativo') {
+    const outrosAdmins = await c.env.DB.prepare(
+      "SELECT COUNT(*) AS total FROM usuarios WHERE papel = 'admin' AND status = 'ativo' AND id <> ?",
+    ).bind(id).first<{ total: number }>();
+    if ((outrosAdmins?.total || 0) === 0) {
+      return c.json({ status: 'error', error: 'Mantenha pelo menos um administrador ativo no sistema.' }, 400);
+    }
+  }
+
+  await c.env.DB.prepare('DELETE FROM sessoes_usuario WHERE usuario_id = ?').bind(id).run().catch(() => {});
+  await c.env.DB.prepare('DELETE FROM notificacoes_usuario WHERE usuario_id = ?').bind(id).run().catch(() => {});
+  const resultado = await c.env.DB.prepare('DELETE FROM usuarios WHERE id = ?').bind(id).run();
+  if (!resultado.meta.changes) return c.json({ status: 'error', error: 'Usuário não encontrado.' }, 404);
+
   return c.json({ status: 'sucesso' });
 });
 
@@ -741,6 +835,7 @@ async function processarAnaliseConfirmada(
     cnaeServicio: empresa.cnae_codigo || empresa.cnae,
     descripcionServicio: `${servico} ${servicoDescricao}`.trim(),
     prestadorEsMei: empresa.mei,
+    regimeIncerto: empresa.regime_incerto,
   });
 
   const contexto = {
@@ -762,6 +857,7 @@ async function processarAnaliseConfirmada(
       mei_declarado: meiNfse,
     },
     origem_dados: origemDados,
+    regime_tributario_incerto: empresa.regime_incerto,
     layout_nota: layoutNacional ? 'nacional' : 'antigo',
     revisao_humana: 'confirmada',
     correlacion_formatada: correlacionFormatada,
@@ -850,6 +946,9 @@ app.post('/api/analisar', async (c) => {
     // --- FASE 1: Extraer datos ---
     let datosExtraidos: Record<string, unknown> = {};
     let resultadoOcr: Awaited<ReturnType<typeof extraerDatosNfse>> | null = null;
+    // Texto nativo extraído do PDF (declarado no escopo do handler para ser
+    // reaproveitado na detecção de layout do caminho confirmado).
+    let textoPdfExtraido: string | undefined;
     // Cruzamento com o emissor confirmado na revisão (para origem_dados do relatório).
     let cruzamentoConfirmado: { sugestoes?: Array<{ campo: string; confianca: 'forte' | 'fraca' }> } | null = null;
 
@@ -898,7 +997,6 @@ app.post('/api/analisar', async (c) => {
         const base64 = btoa(binary);
 
         // Se for PDF, extrai texto para usar como evidência adicional.
-        let textoPdfExtraido: string | undefined;
         if (extension === 'pdf') {
           try {
             const { extrairTextoPdf } = await import('./pdf');
@@ -1084,25 +1182,44 @@ app.post('/api/analisar', async (c) => {
 
     // --- Caminho confirmado (humano no modal ou formulário da sidebar) ---
     // Toda a lógica de validação e execução vive em processarAnaliseConfirmada.
-    let cruzamentoConfirmadoForm: { status: string; mensagem?: string; sugestoes: Array<{ campo: string; confianca: 'forte' | 'fraca' }>; divergencias_resolvidas: string[] } | null = null;
+    let cruzamentoConfirmadoForm: CruzamentoConfirmado | null = null;
     try {
       const cruzamentoForm = form.get('cruzamento_emissor');
       if (cruzamentoForm) {
-        const parsed = JSON.parse(cruzamentoForm.toString()) as typeof cruzamentoConfirmadoForm;
+        const parsed = JSON.parse(cruzamentoForm.toString()) as CruzamentoConfirmado | null;
         if (parsed && Array.isArray(parsed.sugestoes)) cruzamentoConfirmadoForm = parsed;
       }
     } catch {
       // payload inválido: ignora
     }
-    const textoLayoutConfirmado = resultadoOcr?.texto_ocr || textoPdfExtraido || '';
+    // O fluxo confirmado lê os dados do formulário. Garante que a extração por
+    // texto (sem arquivo) e os valores mesclados cheguem aqui, em vez de apenas
+    // os campos enviados originalmente pelo cliente.
+    form.set('cnpj', cnpj.replace(/\D/g, ''));
+    form.set('servico', servico);
+    if (servicoDescricao) form.set('servico_descricao', servicoDescricao);
+    if (cnpjTomador) form.set('cnpj_tomador', cnpjTomador);
+    if (codigoServicoNfse) form.set('codigo_servico_nfse', codigoServicoNfse);
+    if (itemListaLc116) form.set('item_lista_lc116', itemListaLc116);
+    if (valor > 0) form.set('valor', String(valor));
+    if (valorLiquido !== undefined) form.set('valor_liquido', String(valorLiquido));
+    if (retencaoIssNfse) form.set('iss_retencao', retencaoIssNfse);
+    if (numeroNfse) form.set('numero_nfse', numeroNfse);
+    if (dataEmissao) form.set('data_emissao', dataEmissao);
+    if (simplesNacionalNfse) form.set('simples_nacional_nfse', simplesNacionalNfse);
+    form.set('mei_nfse', String(meiNfse));
+    if (cidade) form.set('cidade', cidade);
+    if (uf) form.set('uf', uf);
+
+    const textoLayoutConfirmado = resultadoOcr?.texto_ocr || textoPdfExtraido || mensajeForm || '';
     const layoutNacionalConfirmado = /c[oó]digo\s+de\s+tributa[cç][aã]o\s+nacional|local\s+da\s+presta[cç][aã]o\s*\/\s*sigla\s+uf|\b\d{50}\b|nfs?-?e\s+nacional|receita\s+federal\s+do\s+brasil/i.test(textoLayoutConfirmado);
     return processarAnaliseConfirmada(c, env, config, form, archivo instanceof File ? archivo : null, cruzamentoConfirmadoForm, textoLayoutConfirmado, layoutNacionalConfirmado);
   } catch (e) {
-    return c.json({ status: 'error', error: `Error interno: ${e instanceof Error ? e.message : 'desconocido'}` });
+    return c.json({ status: 'error', error: `Erro interno: ${e instanceof Error ? e.message : 'desconhecido'}` });
   }
 });
 
-// Status de an+�lisis
+// Status de análise
 app.get('/api/analisar/status/:taskId', async (c) => {
   const taskId = c.req.param('taskId');
   const id = c.env.DB ? `${taskId}` : taskId;
@@ -1123,7 +1240,7 @@ app.get('/api/analisar/status/:taskId', async (c) => {
 
     return c.json(tarea);
   } catch {
-    return c.json({ status: 'error', error: 'Tarea no encontrada.' }, 404);
+    return c.json({ status: 'error', error: 'Análise não encontrada.' }, 404);
   }
 });
 
@@ -1137,12 +1254,12 @@ app.post('/api/extrair', async (c) => {
     const archivo = form.get('archivo');
 
     if (!archivo || !(archivo instanceof File)) {
-      return c.json({ status: 'error', error: 'Ning+�n archivo enviado.' }, 400);
+      return c.json({ status: 'error', error: 'Nenhum arquivo enviado.' }, 400);
     }
 
     const bytes = new Uint8Array(await archivo.arrayBuffer());
     if (bytes.length > config.maxFileSizeMb * 1024 * 1024) {
-      return c.json({ status: 'error', error: `Archivo muy grande. M+�ximo: ${config.maxFileSizeMb}MB` }, 413);
+      return c.json({ status: 'error', error: `Arquivo muito grande. Máximo: ${config.maxFileSizeMb}MB` }, 413);
     }
 
     const extension = archivo.name.includes('.')
@@ -1186,11 +1303,11 @@ app.post('/api/extrair', async (c) => {
       metodo_ocr: resultado.metodo,
     });
   } catch (e) {
-    return c.json({ status: 'error', error: `Error interno: ${e instanceof Error ? e.message : 'desconocido'}` });
+    return c.json({ status: 'error', error: `Erro interno: ${e instanceof Error ? e.message : 'desconhecido'}` });
   }
 });
 
-// Hist+�rico
+// Histórico
 app.get('/api/historico', async (c) => {
   if (!c.env.DB) return c.json({ status: 'sucesso', analises: [] });
   const limite = parseInt(c.req.query('limite') || '20', 10);
@@ -1209,12 +1326,12 @@ app.get('/api/historico', async (c) => {
   });
 });
 
-// Detalle de an+�lisis
+// Detalhe de análise
 app.get('/api/historico/:analiseId', async (c) => {
   if (!c.env.DB) return c.json({ status: 'error', error: 'Base de datos no configurada' }, 500);
   const analiseId = parseInt(c.req.param('analiseId'), 10);
   const analise = await buscarAnalisePorId(c.env.DB, analiseId);
-  if (!analise) return c.json({ status: 'error', error: 'An+�lisis no encontrada.' }, 404);
+  if (!analise) return c.json({ status: 'error', error: 'Análise não encontrada.' }, 404);
   return c.json({ status: 'sucesso', analise });
 });
 
@@ -1225,48 +1342,48 @@ app.post('/api/geranet/consultar-notas', async (c) => {
   return c.json(resultado);
 });
 
-// Diagn+�stico
+// Diagnóstico
 app.get('/api/diagnostico', (c) => {
   const env = c.env;
-  const apis: Record<string, { nombre: string; status: string; detalle: string }> = {
-    backend: { nombre: 'Backend Wiserule', status: 'online', detalle: 'Servidor corriendo' },
+  const apis: Record<string, { nome: string; status: string; detalhe: string }> = {
+    backend: { nome: 'Backend Wiserule', status: 'online', detalhe: 'Servidor em execução' },
     openrouter: {
-      nombre: 'OpenRouter (LLM)',
+      nome: 'OpenRouter (LLM)',
       status: env.OPENROUTER_API_KEY ? 'online' : 'no_configurada',
-      detalle: env.OPENROUTER_API_KEY ? 'Configurada' : 'OPENROUTER_API_KEY no configurada',
+      detalhe: env.OPENROUTER_API_KEY ? 'Configurada' : 'OPENROUTER_API_KEY não configurada',
     },
-    minhareceita: { nombre: 'MinhaReceita (CNPJ)', status: 'online', detalle: 'API p+�blica' },
+    minhareceita: { nome: 'MinhaReceita (CNPJ)', status: 'online', detalhe: 'API pública' },
     tavily: {
-      nombre: 'Tavily (B+�squeda)',
+      nome: 'Tavily (Busca)',
       status: env.TAVILY_API_KEY ? 'online' : 'no_configurada',
-      detalle: env.TAVILY_API_KEY ? 'Configurada' : 'TAVILY_API_KEY no configurada',
+      detalhe: env.TAVILY_API_KEY ? 'Configurada' : 'TAVILY_API_KEY não configurada',
     },
     geranet: {
-      nombre: 'Geranet (NFSe)',
+      nome: 'Geranet (NFSe)',
       status: env.GERANET_API_KEY ? 'online' : 'no_configurada',
-      detalle: env.GERANET_API_KEY ? 'Configurada' : 'GERANET_API_KEY no configurada',
+      detalhe: env.GERANET_API_KEY ? 'Configurada' : 'GERANET_API_KEY não configurada',
     },
     d1: {
-      nombre: 'Cloudflare D1 (Base)',
+      nome: 'Cloudflare D1 (Base)',
       status: env.DB ? 'online' : 'no_configurada',
-      detalle: env.DB ? 'Conectado' : 'D1 no configurado',
+      detalhe: env.DB ? 'Conectado' : 'D1 não configurado',
     },
   };
 
-  const resumen = { total: 0, online: 0, offline: 0, error: 0, no_configurada: 0 };
+  const resumo = { total: 0, online: 0, offline: 0, error: 0, no_configurada: 0 };
   for (const api of Object.values(apis)) {
-    resumen.total++;
-    if (api.status === 'online') resumen.online++;
-    else if (api.status === 'no_configurada') resumen.no_configurada++;
-    else if (api.status === 'error') resumen.error++;
-    else resumen.offline++;
+    resumo.total++;
+    if (api.status === 'online') resumo.online++;
+    else if (api.status === 'no_configurada') resumo.no_configurada++;
+    else if (api.status === 'error') resumo.error++;
+    else resumo.offline++;
   }
 
   return c.json({
     timestamp: new Date().toISOString(),
     app: env.APP_NAME || 'Wiserule',
     apis,
-    resumen,
+    resumo,
   });
 });
 

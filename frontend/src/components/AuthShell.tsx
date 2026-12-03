@@ -1,15 +1,17 @@
 'use client';
 
-import { FormEvent, ReactNode, useCallback, useEffect, useState } from 'react';
+import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { AuthContext, AuthUser } from '@/contexts/AuthContext';
 
 type User = AuthUser;
-type UserRow = Omit<User, 'status'> & { status: 'ativo' | 'pendente' | 'recusado'; criado_em: string };
+type UserStatus = 'ativo' | 'pendente' | 'recusado';
+type UserRow = Omit<User, 'status'> & { status: UserStatus; criado_em: string };
 type Props = { children: ReactNode };
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ? `${process.env.NEXT_PUBLIC_API_URL}/api` : '/api';
 // Deve coincidir com INATIVIDADE_SESSAO_SEGUNDOS no Worker.
 const INATIVIDADE_MS = 10 * 60 * 1000;
+const SENHA_MINIMA = 6;
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -44,12 +46,15 @@ function Marca() {
   );
 }
 
+function rotuloStatus(status: UserStatus): string {
+  return status === 'ativo' ? 'Ativo' : status === 'pendente' ? 'Aguardando ativação' : 'Desativado';
+}
+
 export default function AuthShell({ children }: Props) {
   const [user, setUser] = useState<User | null>(null);
   const [checking, setChecking] = useState(true);
-  const [mode, setMode] = useState<'login' | 'cadastro' | 'bootstrap'>('login');
+  const [mode, setMode] = useState<'login' | 'bootstrap'>('login');
   const [bootstrapAvailable, setBootstrapAvailable] = useState(false);
-  const [apiAvailable, setApiAvailable] = useState(true);
   const [adminOpen, setAdminOpen] = useState(false);
   const [rows, setRows] = useState<UserRow[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
@@ -57,23 +62,35 @@ export default function AuthShell({ children }: Props) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
+  // Criação e edição de usuários (exclusivo de administradores).
+  const [createOpen, setCreateOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const appRef = useRef<HTMLDivElement>(null);
+
+  // Mantém o conteúdo do app inerte enquanto o login estiver aberto, sem
+  // disparar o aviso de atributo booleano do React (inert é aplicado via DOM).
+  useEffect(() => {
+    const app = appRef.current;
+    if (!app) return;
+    if (user) app.removeAttribute('inert');
+    else app.setAttribute('inert', '');
+  }, [user]);
+
   // Encerra a sessão local após 10 minutos sem interação do usuário.
   useEffect(() => {
     if (!user) return;
-    let timer = window.setTimeout(() => {
+    const encerrar = () => {
       setUser(null);
       setAdminOpen(false);
       setMode('login');
       setError('Sua sessão foi encerrada após 10 minutos de inatividade. Entre novamente.');
-    }, INATIVIDADE_MS);
+    };
+    let timer = window.setTimeout(encerrar, INATIVIDADE_MS);
     const reiniciar = () => {
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        setUser(null);
-        setAdminOpen(false);
-        setMode('login');
-        setError('Sua sessão foi encerrada após 10 minutos de inatividade. Entre novamente.');
-      }, INATIVIDADE_MS);
+      timer = window.setTimeout(encerrar, INATIVIDADE_MS);
     };
     const eventos: Array<keyof WindowEventMap> = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
     eventos.forEach((evento) => window.addEventListener(evento, reiniciar, { passive: true }));
@@ -85,20 +102,13 @@ export default function AuthShell({ children }: Props) {
 
   const checkSession = useCallback(async () => {
     try {
-      const data = await request<{ usuario: User | null }>('/auth/sessao')
-      setApiAvailable(true);
+      const data = await request<{ usuario: User | null }>('/auth/sessao');
       setUser(data.usuario);
     } catch (cause) {
       // 401 significa sessão inexistente/expirada: a API está acessível, apenas
-      // não há login. Só marcamos a API como indisponível em falhas de rede/5xx.
-      const status = (cause as Error & { status?: number }).status;
-      if (status === 401) {
-        setApiAvailable(true);
-        setUser(null);
-      } else {
-        setApiAvailable(false);
-        setUser(null);
-      }
+      // não há login. Qualquer outra falha também leva à tela de login; o erro
+      // aparece de forma objetiva quando o usuário tentar entrar.
+      setUser(null);
     } finally {
       setChecking(false);
     }
@@ -107,8 +117,8 @@ export default function AuthShell({ children }: Props) {
   useEffect(() => {
     void checkSession();
     void request<{ inicializacaoDisponivel: boolean }>('/auth/configuracao')
-      .then((data) => { setApiAvailable(true); setBootstrapAvailable(data.inicializacaoDisponivel); })
-      .catch(() => { setApiAvailable(false); setBootstrapAvailable(false); });
+      .then((data) => { setBootstrapAvailable(data.inicializacaoDisponivel); })
+      .catch(() => { setBootstrapAvailable(false); });
   }, [checkSession]);
 
   // Qualquer resposta 401 da API encerra a sessão local e exibe o login.
@@ -150,11 +160,7 @@ export default function AuthShell({ children }: Props) {
     const form = new FormData(event.currentTarget);
     const payload = Object.fromEntries(form.entries());
     try {
-      if (mode === 'cadastro') {
-        await request('/auth/cadastro', { method: 'POST', body: JSON.stringify(payload) });
-        setNotice('Cadastro recebido. O acesso ficará disponível assim que um administrador aprovar sua solicitação.');
-        setMode('login');
-      } else if (mode === 'bootstrap') {
+      if (mode === 'bootstrap') {
         const data = await request<{ usuario: User }>('/auth/bootstrap', { method: 'POST', body: JSON.stringify(payload) });
         setUser(data.usuario);
         setBootstrapAvailable(false);
@@ -170,16 +176,77 @@ export default function AuthShell({ children }: Props) {
     }
   };
 
-  const atualizarUsuario = async (usuario: UserRow, status: 'ativo' | 'recusado', papel = usuario.papel) => {
+  const atualizarUsuario = async (usuario: UserRow, status: UserStatus, papel = usuario.papel) => {
     setError('');
+    setNotice('');
     try {
       await request(`/usuarios/${encodeURIComponent(usuario.id)}`, {
         method: 'PATCH',
         body: JSON.stringify({ status, papel }),
       });
+      setNotice(`Conta de ${usuario.nome} atualizada.`);
       await carregarUsuarios();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar o usuário.');
+    }
+  };
+
+  const criarUsuario = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setCreating(true);
+    setError('');
+    setNotice('');
+    const form = new FormData(event.currentTarget);
+    const payload = Object.fromEntries(form.entries());
+    try {
+      await request('/usuarios', { method: 'POST', body: JSON.stringify(payload) });
+      setNotice(`Conta de ${String(payload.nome)} criada.`);
+      setCreateOpen(false);
+      await carregarUsuarios();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível criar o usuário.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const salvarEdicao = async (event: FormEvent<HTMLFormElement>, usuario: UserRow) => {
+    event.preventDefault();
+    setSaving(true);
+    setError('');
+    setNotice('');
+    const form = new FormData(event.currentTarget);
+    const payload: Record<string, string> = {
+      nome: String(form.get('nome') || ''),
+      email: String(form.get('email') || ''),
+      papel: String(form.get('papel') || usuario.papel),
+      status: String(form.get('status') || usuario.status),
+    };
+    const senha = String(form.get('senha') || '');
+    if (senha) payload.senha = senha;
+    try {
+      await request(`/usuarios/${encodeURIComponent(usuario.id)}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      setNotice(`Conta de ${payload.nome} atualizada.`);
+      setEditingId(null);
+      await carregarUsuarios();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível salvar as alterações.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const excluirUsuario = async (usuario: UserRow) => {
+    if (!window.confirm(`Excluir a conta de ${usuario.nome} (${usuario.email})? Esta ação não pode ser desfeita.`)) return;
+    setError('');
+    setNotice('');
+    try {
+      await request(`/usuarios/${encodeURIComponent(usuario.id)}`, { method: 'DELETE' });
+      setNotice(`Conta de ${usuario.nome} excluída.`);
+      if (editingId === usuario.id) setEditingId(null);
+      await carregarUsuarios();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível excluir o usuário.');
     }
   };
 
@@ -194,10 +261,10 @@ export default function AuthShell({ children }: Props) {
     <AuthContext.Provider value={{
       user,
       signOut: sair,
-      openUserManagement: () => { setError(''); setAdminOpen(true); },
+      openUserManagement: () => { setError(''); setNotice(''); setCreateOpen(false); setEditingId(null); setAdminOpen(true); },
     }}>
       <>
-      <div className="auth-app" inert={!user}>
+      <div ref={appRef} className="auth-app">
         {children}
       </div>
       {(checking || !user) && (
@@ -214,26 +281,25 @@ export default function AuthShell({ children }: Props) {
                 <>
                   <div className="auth-heading">
                     <span className="auth-eyebrow">ACESSO À PLATAFORMA</span>
-                    <h1 id="auth-title">{mode === 'cadastro' ? 'Solicite seu acesso.' : mode === 'bootstrap' ? 'Configure o administrador.' : 'Bem-vindo de volta.'}</h1>
-                    <p>{mode === 'cadastro' ? 'Crie seu cadastro. Um administrador precisará aprová-lo antes do primeiro acesso.' : mode === 'bootstrap' ? 'Crie a primeira conta administrativa com a chave de configuração fornecida pelo responsável técnico.' : 'Entre com seu e-mail e senha para continuar.'}</p>
+                    <h1 id="auth-title">{mode === 'bootstrap' ? 'Configurar administrador' : 'Entrar na plataforma'}</h1>
+                    <p>{mode === 'bootstrap'
+                      ? 'Crie a primeira conta administrativa com a chave de configuração fornecida.'
+                      : 'Use o e-mail e a senha fornecidos pelo administrador.'}</p>
                   </div>
-                    {!apiAvailable && <div className="auth-alert auth-alert-error" role="alert">Não foi possível acessar a API de autenticação neste endereço. A atualização do site ainda não foi publicada no Cloudflare Pages; atualize a implantação para que /api alcance o Worker.</div>}
                   <form className="auth-form" onSubmit={handleSubmit}>
-                    {mode !== 'login' && <label>Nome completo<input name="nome" autoComplete="name" minLength={2} maxLength={100} placeholder="Como podemos chamar você?" required /></label>}
+                    {mode === 'bootstrap' && <label>Nome completo<input name="nome" autoComplete="name" minLength={2} maxLength={100} placeholder="Como podemos chamar você?" required /></label>}
                     {mode === 'bootstrap' && <label>Chave de inicialização<input name="segredo" type="password" autoComplete="off" placeholder="Chave privada do administrador" required /></label>}
                     <label>E-mail<input name="email" type="email" autoComplete="email" maxLength={254} placeholder="voce@empresa.com.br" required /></label>
-                    <label>Senha<input name="senha" type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={12} maxLength={128} placeholder={mode === 'login' ? 'Sua senha' : 'Mínimo de 12 caracteres'} required /></label>
+                    <label>Senha<input name="senha" type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={SENHA_MINIMA} maxLength={128} placeholder="Sua senha" required /></label>
                     {error && <div className="auth-alert auth-alert-error" role="alert">{error}</div>}
                     {notice && <div className="auth-alert auth-alert-success" role="status">{notice}</div>}
-                    <button className="auth-submit" type="submit" disabled={busy}>{busy ? <><span className="auth-spinner" /> Aguarde...</> : mode === 'cadastro' ? 'Solicitar acesso' : mode === 'bootstrap' ? 'Criar administrador' : 'Entrar com segurança'}<span aria-hidden="true">↗</span></button>
+                    <button className="auth-submit" type="submit" disabled={busy}>
+                      {busy ? <><span className="auth-spinner" /> Aguarde...</> : mode === 'bootstrap' ? 'Criar administrador' : 'Entrar'}
+                    </button>
                   </form>
-                  {mode === 'login' ? (
-                    <p className="auth-switch">Ainda não tem acesso? <button type="button" onClick={() => { setError(''); setNotice(''); setMode('cadastro'); }}>Criar cadastro</button></p>
-                  ) : (
-                    <p className="auth-switch">Já tem cadastro? <button type="button" onClick={() => { setError(''); setNotice(''); setMode('login'); }}>Voltar ao login</button></p>
-                  )}
-                  {bootstrapAvailable && mode === 'login' && <button type="button" className="auth-bootstrap-link" onClick={() => { setError(''); setMode('bootstrap'); }}>Configurar primeira conta administrativa</button>}
-                  <div className="auth-security"><span aria-hidden="true">◆</span> Senhas protegidas. Acesso liberado mediante aprovação.</div>
+                  {mode === 'bootstrap'
+                    ? <button type="button" className="auth-bootstrap-link" onClick={() => { setError(''); setNotice(''); setMode('login'); }}>Voltar ao login</button>
+                    : bootstrapAvailable && <button type="button" className="auth-bootstrap-link" onClick={() => { setError(''); setNotice(''); setMode('bootstrap'); }}>Configurar primeira conta administrativa</button>}
                 </>
               )}
             </div>
@@ -243,17 +309,80 @@ export default function AuthShell({ children }: Props) {
       {adminOpen && user?.papel === 'admin' && (
         <div className="auth-admin-overlay" role="dialog" aria-modal="true" aria-labelledby="users-title">
           <section className="auth-admin-panel">
-            <header className="auth-admin-header"><div><span className="auth-eyebrow">CONTROLE DE ACESSO</span><h2 id="users-title">Gerenciamento de usuários</h2><p>Aprove cadastros e defina quem pode administrar a plataforma.</p></div><button type="button" className="auth-close" onClick={() => setAdminOpen(false)} aria-label="Fechar">×</button></header>
-            {error && <div className="auth-alert auth-alert-error" role="alert">{error}</div>}
-            {loadingUsers ? <div className="auth-checking"><span className="auth-spinner" /> Carregando usuários...</div> : rows.length === 0 ? <div className="auth-empty">Nenhum cadastro encontrado.</div> : (
-              <div className="auth-user-list">{rows.map((row) => (
+            <header className="auth-admin-header">
+              <div><span className="auth-eyebrow">CONTROLE DE ACESSO</span><h2 id="users-title">Gerenciamento de usuários</h2><p>Crie, edite, ative ou exclua contas da plataforma.</p></div>
+              <button type="button" className="auth-close" onClick={() => setAdminOpen(false)} aria-label="Fechar">×</button>
+            </header>
+
+            <div className="auth-user-toolbar">
+              <button type="button" className="auth-new-user" onClick={() => { setError(''); setNotice(''); setCreateOpen((open) => !open); setEditingId(null); }}>
+                {createOpen ? 'Fechar cadastro' : '+ Novo usuário'}
+              </button>
+              <span>{rows.length} conta(s) cadastrada(s)</span>
+            </div>
+
+            {createOpen && (
+              <form className="auth-user-form" onSubmit={criarUsuario}>
+                <h3>Nova conta</h3>
+                <div className="auth-user-form-grid">
+                  <label>Nome<input name="nome" autoComplete="off" minLength={2} maxLength={100} placeholder="Nome completo" required /></label>
+                  <label>E-mail<input name="email" type="email" autoComplete="off" maxLength={254} placeholder="voce@empresa.com.br" required /></label>
+                  <label>Senha inicial<input name="senha" type="password" autoComplete="new-password" minLength={SENHA_MINIMA} maxLength={128} placeholder={`Mínimo de ${SENHA_MINIMA} caracteres`} required /></label>
+                  <label>Papel<select name="papel" defaultValue="usuario"><option value="usuario">Usuário</option><option value="admin">Administrador</option></select></label>
+                  <label>Status<select name="status" defaultValue="ativo"><option value="ativo">Ativo</option><option value="pendente">Aguardando ativação</option><option value="recusado">Desativado</option></select></label>
+                </div>
+                {error && <div className="auth-alert auth-alert-error" role="alert">{error}</div>}
+                <div className="auth-user-form-actions">
+                  <button type="button" className="auth-cancel" onClick={() => setCreateOpen(false)}>Cancelar</button>
+                  <button type="submit" className="auth-save" disabled={creating}>{creating ? 'Criando...' : 'Criar conta'}</button>
+                </div>
+              </form>
+            )}
+
+            {!createOpen && error && <div className="auth-alert auth-alert-error" role="alert">{error}</div>}
+            {!createOpen && notice && <div className="auth-alert auth-alert-success" role="status">{notice}</div>}
+
+            {loadingUsers ? <div className="auth-checking"><span className="auth-spinner" /> Carregando usuários...</div> : rows.length === 0 ? <div className="auth-empty">Nenhum usuário cadastrado.</div> : (
+              <div className="auth-user-list">{rows.map((row) => editingId === row.id ? (
+                <form className="auth-user-form auth-user-form-inline" key={row.id} onSubmit={(event) => void salvarEdicao(event, row)}>
+                  <h3>Editar {row.nome}</h3>
+                  <div className="auth-user-form-grid">
+                    <label>Nome<input name="nome" defaultValue={row.nome} minLength={2} maxLength={100} required /></label>
+                    <label>E-mail<input name="email" type="email" defaultValue={row.email} maxLength={254} required /></label>
+                    <label>Nova senha (opcional)<input name="senha" type="password" autoComplete="new-password" minLength={SENHA_MINIMA} maxLength={128} placeholder="Deixe em branco para manter" /></label>
+                    <label>Papel<select name="papel" defaultValue={row.papel}><option value="usuario">Usuário</option><option value="admin">Administrador</option></select></label>
+                    <label>Status<select name="status" defaultValue={row.status}><option value="ativo">Ativo</option><option value="pendente">Aguardando ativação</option><option value="recusado">Desativado</option></select></label>
+                  </div>
+                  <div className="auth-user-form-actions">
+                    <button type="button" className="auth-cancel" onClick={() => setEditingId(null)}>Cancelar</button>
+                    <button type="submit" className="auth-save" disabled={saving}>{saving ? 'Salvando...' : 'Salvar alterações'}</button>
+                  </div>
+                </form>
+              ) : (
                 <article className="auth-user-item" key={row.id}>
-                  <div className="auth-user-details"><strong>{row.nome}</strong><span>{row.email}</span><small>{new Date(`${row.criado_em.replace(' ', 'T')}Z`).toLocaleDateString('pt-BR')} · {row.papel === 'admin' ? 'Administrador' : 'Usuário'} · <b className={`auth-status auth-status-${row.status}`}>{row.status === 'ativo' ? 'Ativo' : row.status === 'pendente' ? 'Aguardando aprovação' : 'Recusado'}</b></small></div>
-                  <div className="auth-user-actions">{row.status !== 'ativo' && <button type="button" className="auth-approve" onClick={() => void atualizarUsuario(row, 'ativo')}>Aprovar</button>}{row.status !== 'recusado' && row.id !== user.id && <button type="button" className="auth-reject" onClick={() => void atualizarUsuario(row, 'recusado')}>Recusar</button>}{row.status === 'ativo' && row.id !== user.id && <button type="button" className="auth-role" onClick={() => void atualizarUsuario(row, 'ativo', row.papel === 'admin' ? 'usuario' : 'admin')}>{row.papel === 'admin' ? 'Remover admin' : 'Tornar admin'}</button>}</div>
+                  <div className="auth-user-details">
+                    <strong>{row.nome}</strong>
+                    <span>{row.email}</span>
+                    <small>
+                      {new Date(`${row.criado_em.replace(' ', 'T')}Z`).toLocaleDateString('pt-BR')} · {row.papel === 'admin' ? 'Administrador' : 'Usuário'} ·{' '}
+                      <b className={`auth-status auth-status-${row.status}`}>{rotuloStatus(row.status)}</b>
+                    </small>
+                  </div>
+                  <div className="auth-user-actions">
+                    {row.status !== 'ativo' && <button type="button" className="auth-approve" onClick={() => void atualizarUsuario(row, 'ativo')}>Ativar</button>}
+                    {row.status === 'ativo' && row.id !== user.id && <button type="button" className="auth-reject" onClick={() => void atualizarUsuario(row, 'recusado')}>Desativar</button>}
+                    <button type="button" className="auth-edit" onClick={() => { setError(''); setNotice(''); setCreateOpen(false); setEditingId(row.id); }}>Editar</button>
+                    {row.id !== user.id && <button type="button" className="auth-role" onClick={() => void atualizarUsuario(row, row.status, row.papel === 'admin' ? 'usuario' : 'admin')}>{row.papel === 'admin' ? 'Remover admin' : 'Tornar admin'}</button>}
+                    {row.id !== user.id && <button type="button" className="auth-delete" onClick={() => void excluirUsuario(row)}>Excluir</button>}
+                  </div>
                 </article>
               ))}</div>
             )}
-            <footer className="auth-admin-footer"><span>Somente administradores podem aprovar ou alterar acessos.</span><button type="button" onClick={() => void carregarUsuarios()}>Atualizar lista</button></footer>
+
+            <footer className="auth-admin-footer">
+              <span>Somente administradores podem criar, editar, ativar ou excluir contas.</span>
+              <button type="button" onClick={() => void carregarUsuarios()}>Atualizar lista</button>
+            </footer>
           </section>
         </div>
       )}

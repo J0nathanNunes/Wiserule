@@ -275,12 +275,13 @@ export function formatearClasificacionParaLlm(params: {
   cnaeServicio?: string;
   descripcionServicio?: string;
   prestadorEsMei?: boolean;
+  regimeIncerto?: boolean;
 }): string {
   const localIss = clasificarLocalIss(params.lc116Codigo);
   const retenciones = clasificarRetenciones(params.simplesNacional);
   const ibscbs = clasificarIbscbs();
   const cotaPatronal = clasificarCotaPatronal(
-    params.prestadorEsMei || false,
+    params.regimeIncerto ? false : (params.prestadorEsMei || false),
     params.descripcionServicio || '',
     params.cnaeServicio || '',
     params.cnpjTomador || '',
@@ -307,7 +308,10 @@ export function formatearClasificacionParaLlm(params: {
   }
 
   partes.push('### Retenções Federais (IN RFB 2.100/2022)');
-  if (params.simplesNacional) {
+  if (params.regimeIncerto) {
+    partes.push('Regime tributário do prestador NÃO confirmado (consulta cadastral incompleta). NÃO presumir optante nem não optante do Simples Nacional: as retenções federais são apenas referência e exigem confirmação do enquadramento antes de qualquer decisão.');
+    partes.push('Base legal: LC 123/2006, art. 13 (quando aplicável) e IN RFB 2.100/2022.');
+  } else if (params.simplesNacional) {
     partes.push('Empresa optante do Simples Nacional → avaliar as dispensas de retenção conforme regime, natureza do serviço e legislação aplicável; não presumir dispensa universal para todos os tributos.');
     partes.push('Base legal: LC 123/2006, art. 13');
   } else {
@@ -326,13 +330,18 @@ export function formatearClasificacionParaLlm(params: {
   }
 
   partes.push('', '### INSS - Cota Patronal (art. 195, I, CF)');
-  partes.push(`Exige cota patronal: ${cotaPatronal.exige_cota_patronal ? 'Sim' : 'Não'}`);
-  if (cotaPatronal.porcentaje > 0) {
-    partes.push(`Percentual: ${cotaPatronal.porcentaje}% sobre o valor`);
+  if (params.regimeIncerto) {
+    partes.push('Regime/MEI do prestador NÃO confirmado: a cota patronal não pode ser concluída. Confirme o enquadramento (MEI, Simples ou regime geral) antes de decidir.');
+    partes.push('Base legal: Lei 8.212/91, art. 31 e arts. 22/55 (conforme o caso).');
+  } else {
+    partes.push(`Exige cota patronal: ${cotaPatronal.exige_cota_patronal ? 'Sim' : 'Não'}`);
+    if (cotaPatronal.porcentaje > 0) {
+      partes.push(`Percentual: ${cotaPatronal.porcentaje}% sobre o valor`);
+    }
+    partes.push(`Arrecadação: ${cotaPatronal.recaudacion}`);
+    partes.push(`Observação: ${cotaPatronal.observacion}`);
+    partes.push(`Base legal: ${cotaPatronal.base_legal}`);
   }
-  partes.push(`Arrecadação: ${cotaPatronal.recaudacion}`);
-  partes.push(`Observação: ${cotaPatronal.observacion}`);
-  partes.push(`Base legal: ${cotaPatronal.base_legal}`);
 
   partes.push('', '### IBS/CBS - Reforma Tributária (EC 132/2023)');
   partes.push(`CST: ${ibscbs.cst} | cIndOp: ${ibscbs.cindop}`);

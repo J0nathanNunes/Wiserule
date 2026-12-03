@@ -25,6 +25,10 @@ export interface EmpresaData {
   matriz_filial: string;
   simples_nacional: boolean;
   mei: boolean;
+  // true quando o cadastro foi obtido por uma fonte que não informa
+  // Simples/MEI (ex.: fallback BrasilAPI) ou quando a consulta falhou.
+  // Nesse caso o regime não pode ser presumido como "não optante".
+  regime_incerto: boolean;
   data_opcao_simples: string | null;
   data_exclusao_simples: string | null;
   data_opcao_mei: string | null;
@@ -55,6 +59,7 @@ export function emptyEmpresa(cnpj: string, situacao = ''): EmpresaData {
     matriz_filial: '',
     simples_nacional: false,
     mei: false,
+    regime_incerto: true,
     data_opcao_simples: null,
     data_exclusao_simples: null,
     data_opcao_mei: null,
@@ -95,6 +100,7 @@ export async function consultarCnpj(cnpj: string, minhaReceitaUrl: string): Prom
       matriz_filial: data.descricao_identificador_matriz_filial || '',
       simples_nacional: data.opcao_pelo_simples === true,
       mei: data.opcao_pelo_mei === true,
+      regime_incerto: false,
       data_opcao_simples: data.data_opcao_pelo_simples || null,
       data_exclusao_simples: data.data_exclusao_do_simples || null,
       data_opcao_mei: data.data_opcao_pelo_mei || null,

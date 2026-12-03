@@ -21,6 +21,8 @@
 
 ## 🧠 Arquitetura
 
+> **Nota:** o deploy atual usa **Cloudflare Worker + D1 + Durable Objects** (`worker/`) e frontend Next.js estático no **Cloudflare Pages**. O diagrama e a lista de APIs abaixo descrevem o backend Python legado (`backend/`), mantido como referência.
+
 ```
 [Usuário] → Chat (Next.js + Tailwind)
                 ↓ HTTP/JSON
@@ -83,14 +85,14 @@ Se o login já estiver em uso, aplique também as migrações da central de noti
   npx wrangler secret put AUTH_BOOTSTRAP_SECRET
   ```
 
-3. Publique o Worker e abra o Wiserule. Na tela de login, use **Configurar primeira conta administrativa**. Informe o segredo, nome, e-mail e uma senha com pelo menos 12 caracteres. A inicialização só funciona quando ainda não há administrador.
+3. Publique o Worker e abra o Wiserule. Na tela de login, use **Configurar primeira conta administrativa**. Informe o segredo, nome, e-mail e uma senha com pelo menos 6 caracteres. A inicialização só funciona quando ainda não há administrador.
 4. Após criar a conta inicial, remova o segredo de provisionamento:
 
   ```bash
   npx wrangler secret delete AUTH_BOOTSTRAP_SECRET
   ```
 
-Novos cadastros entram como **pendentes** e não recebem sessão. Um administrador aprova ou recusa cada solicitação em **Gerenciar usuários** e pode conceder/remover o papel administrativo. O rodapé da barra lateral apresenta perfil e notificações; o histórico guarda pedidos de acesso, decisões e erros de servidor por usuário, com indicador de não lidas. As sessões usam cookies `HttpOnly`, `Secure` e `SameSite=None`; as senhas são armazenadas com PBKDF2-SHA-256 e sal aleatório. A sessão expira após **10 minutos de inatividade** (renovada a cada requisição autenticada) ou 30 dias desde o login; ao expirar, o app volta automaticamente à tela de login. A Pages Function `frontend/functions/api/[[path]].ts` encaminha `/api/*` ao Worker e mantém as respostas, inclusive os cookies de sessão, no domínio do Pages. No Cloudflare Pages, configure a pasta `frontend` como diretório raiz, `npm run build` como comando de compilação e `out` como diretório de saída. Para desenvolvimento local, configure `NEXT_PUBLIC_API_URL` apontando para o Worker, habilite `http://localhost:3000` em `CORS_ORIGINS`, configure `AUTH_BOOTSTRAP_SECRET` como segredo local do Wrangler e aplique as migrações ao banco local.
+Não há autoatendimento de acesso. As contas são criadas por um administrador em **Gerenciar usuários**, que também pode editar nome/e-mail/senha/papel, ativar, desativar e excluir usuários. As rotas de administração são `GET/POST /api/usuarios` e `PATCH/DELETE /api/usuarios/:id` (somente administradores). O rodapé da barra lateral apresenta perfil e notificações; o histórico guarda decisões de acesso e erros de servidor por usuário, com indicador de não lidas. As sessões usam cookies `HttpOnly`, `Secure` e `SameSite=None`; as senhas são armazenadas com PBKDF2-SHA-256 e sal aleatório. A sessão expira após **10 minutos de inatividade** (renovada por ações do usuário, não pelo polling de notificações) ou 30 dias desde o login; ao expirar, o app volta automaticamente à tela de login. A Pages Function `frontend/functions/api/[[path]].ts` encaminha `/api/*` ao Worker e mantém as respostas, inclusive os cookies de sessão, no domínio do Pages. No Cloudflare Pages, configure a pasta `frontend` como diretório raiz, `npm run build` como comando de compilação e `out` como diretório de saída. Para desenvolvimento local, configure `NEXT_PUBLIC_API_URL` apontando para o Worker, habilite `http://localhost:3000` em `CORS_ORIGINS`, configure `AUTH_BOOTSTRAP_SECRET` como segredo local do Wrangler e aplique as migrações ao banco local.
 
 ### 1. Clone o repositório
 
