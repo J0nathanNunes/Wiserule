@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="Wiserule">
+  <rect width="24" height="24" rx="5" fill="#0a1119"/>
+  <path d="M2.5 4h7l11.5 16h-7L2.5 4Z" fill="#d4a45c"/>
+  <path d="M14.2 4h7.3l-6.1 8.8-3.8-5.3L14.2 4Z" fill="#d4a45c" opacity=".78"/>
+</svg>
