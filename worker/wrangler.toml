@@ -33,7 +33,7 @@ MODELO_OCR_ALT = "google/gemini-2.5-flash"
 MODELO_VISAO_ALT = "openai/gpt-5-mini"
 
 # CORS
-CORS_ORIGINS = "https://wiserule.com,https://www.wiserule.com,https://wiserule.pages.dev,http://localhost:3000"
+CORS_ORIGINS = "https://wiserule.com,https://www.wiserule.com,https://wiserule.pages.dev,https://rule.wisespace.org,http://localhost:3000"
 
 # NOTA: Las claves secretas (OPENROUTER_API_KEY, TAVILY_API_KEY, GERANET_API_KEY, etc.)
 # se configuran en el dashboard de Cloudflare > Workers > Settings > Variables
